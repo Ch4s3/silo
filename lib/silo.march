@@ -1,0 +1,203 @@
+mod Silo do
+
+  type Error =
+    InvalidInput(String)
+    | NotFound
+    | Forbidden
+    | PreconditionFailed
+    | TooLarge(Int)
+    | Transport(String)
+    | Protocol(String)
+    | Service(Int, Option(String), Option(String))
+
+  type Addressing = PathStyle | VirtualHosted
+
+  type PutOptions = { content_type : Option(String), create_only : Bool }
+
+  type ObjectMeta = {
+    size : Option(Int),
+    etag : Option(String),
+    content_type : Option(String)
+  }
+
+  type SignedRequest = {
+    url : String,
+    required_headers : List((String, String)),
+    expires_at : Int
+  }
+
+  type Target = {
+    tls : Bool,
+    host : String,
+    port : Int,
+    authority : String,
+    origin : String,
+    path : String,
+    region : String
+  }
+
+  opaque type Credentials = Credentials(String, String, Option(String))
+
+  opaque type Config = Config(Bool, String, Int, String, String, Credentials)
+
+  let max_object_bytes = 16777216
+
+  pfn printable(s) do
+    List.all(Bytes.to_list(Bytes.from_string(s)), fn c -> c >= 32 && c < 127)
+  end
+
+  pfn token_text(s) do
+    s != "" && printable(s) && !String.contains(s, " ")
+  end
+
+  doc """
+  Validate an S3 access key, secret key, and optional session token.
+  Returns opaque credentials or InvalidInput. This performs no network call.
+  """
+  fn credentials(access_key : String, secret_key : String, session_token : Option(String)) : Result(Credentials, Error) do
+    let valid_token =
+      match session_token do
+      None -> true
+      Some(s) -> token_text(s)
+      end
+    if token_text(access_key) && !String.contains(access_key, "/") && !String.contains(access_key, ",") && token_text(secret_key) && valid_token do
+      Ok(Credentials(access_key, secret_key, session_token))
+    else
+      Err(Silo.Error.InvalidInput("invalid S3 credentials"))
+    end
+  end
+
+  pfn label_byte(c) do
+    c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 45
+  end
+
+  pfn label(s) do
+    s != "" && !String.starts_with(s, "-") && !String.ends_with(s, "-") && List.all(Bytes.to_list(Bytes.from_string(s)), label_byte)
+  end
+
+  pfn hostname(s) do
+    List.all(String.split(s, "."), label) && s != ""
+  end
+
+  pfn checked_config(endpoint, region, bucket, addressing, creds, local) do
+    match Uri.parse(endpoint) do
+    URI(scheme, raw_host, port, path, query, fragment) -> do
+      let host = String.to_lowercase(raw_host)
+      let default_port = if local do 80 else 443 end
+      let p = Option.unwrap_or(port, default_port)
+      let expected_scheme = if local do "http" else "https" end
+      let plain_host = scheme ++ "://" ++ raw_host
+      let authority =
+        match port do
+        None -> plain_host
+        Some(n) -> plain_host ++ ":" ++ int_to_string(n)
+        end
+      let valid_origin =
+        (endpoint == authority || endpoint == authority ++ "/") && query == "" && fragment == "" && (path == "" || path == "/") && scheme == expected_scheme && p >= 1 && p <= 65535 && hostname(host)
+      if !valid_origin || local && host != "127.0.0.1" do
+        Err(Silo.Error.InvalidInput("invalid S3 endpoint"))
+      else
+        if !label(region) || !hostname(bucket) || String.byte_size(bucket) < 3 || String.byte_size(bucket) > 63 do
+          Err(Silo.Error.InvalidInput("invalid S3 region or bucket"))
+        else
+          match addressing do
+          PathStyle -> Ok(Config(!local, host, p, "/" ++ bucket, region, creds))
+          VirtualHosted -> Ok(Config(true, bucket ++ "." ++ host, p, "", region, creds))
+          end
+        end
+      end
+    end
+    end
+  end
+
+  doc """
+  Configure an HTTPS endpoint, region, and bucket. Use PathStyle with region
+  "auto" for R2, or VirtualHosted with the bucket's AWS region for S3.
+  The endpoint must be an origin with an optional port and trailing slash.
+  """
+  fn config(endpoint : String, region : String, bucket : String, addressing : Addressing, creds : Credentials) : Result(Config, Error) do
+    checked_config(endpoint, region, bucket, addressing, creds, false)
+  end
+
+  doc """Configure a path-style HTTP endpoint at 127.0.0.1 for local development."""
+  fn local_config(endpoint : String, region : String, bucket : String, creds : Credentials) : Result(Config, Error) do
+    checked_config(endpoint, region, bucket, PathStyle, creds, true)
+  end
+
+  doc """
+  Construct a request target from an object key of 1 to 1024 bytes before
+  percent encoding. Repeated slashes and literal percent signs are preserved
+  as distinct key data.
+  """
+  fn target(config : Config, key : String) : Result(Target, Error) do
+    match config do
+    Config(tls, host, port, prefix, region, _) -> do
+      match Silo.Bounds.key_length(String.byte_size(key)) do
+      None -> Err(Silo.Error.InvalidInput("invalid object key length"))
+      Some(_) -> do
+        let default_port = if tls do 443 else 80 end
+        let authority =
+          if port == default_port do
+            host
+          else
+            host ++ ":" ++ int_to_string(port)
+          end
+        let scheme = if tls do "https://" else "http://" end
+        let path =
+          prefix ++
+          "/" ++
+          String.join(List.map(String.split(key, "/"), Uri.encode), "/")
+        Ok(
+          {
+            tls: tls,
+            host: host,
+            port: port,
+            authority: authority,
+            origin: scheme ++ authority,
+            path: path,
+            region: region
+          }
+        )
+      end
+      end
+    end
+    end
+  end
+
+  fn signing_identity(config : Config) : (String, Option(String)) do
+    match config do
+    Config(_, _, _, _, _, Credentials(access, _, token)) -> (access, token)
+    end
+  end
+
+  fn sign(config : Config, date : String, stamp : String, canonical : String) : String do
+    match config do
+    Config(_, _, _, _, region, Credentials(_, secret, _)) -> Silo.Sigv4.signature(secret, date, region, stamp, canonical)
+    end
+  end
+
+  fn put_headers(options : PutOptions) : Result(List((String, String)), Error) do
+    let conditions = if options.create_only do [("if-none-match", "*")] else [] end
+    match options.content_type do
+    None -> Ok(conditions)
+    Some(s) -> do
+      if !printable(s) || String.trim(s) == "" do
+        Err(Silo.Error.InvalidInput("invalid content type"))
+      else
+        do
+          let normalized =
+            String.join(
+              List.filter(
+                String.split(String.trim(s), " "),
+                fn part -> part != ""
+              ),
+              " "
+            )
+          Ok(Cons(("content-type", normalized), conditions))
+        end
+      end
+    end
+    end
+  end
+
+end

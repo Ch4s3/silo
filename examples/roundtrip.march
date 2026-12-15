@@ -1,0 +1,105 @@
+mod Main do
+  needs IO.Clock
+  needs IO.Console
+  needs IO.NetConnect
+  needs IO.NetConnect.TLS
+  needs IO.Process
+  needs IO.Random
+
+  pfn env(name, fallback) do
+    match Env.get(name, fallback) do
+    Ok(value) -> value
+    Err(_) -> panic("environment access denied")
+    end
+  end
+
+  pfn check(condition, message) do
+    if condition do Ok(()) else Err(Silo.Protocol(message)) end
+  end
+
+  pfn presigned_request(cfg, key, signed, method, headers, body) do
+    let? target = Silo.target(cfg, key)
+    match Uri.parse(signed.url) do
+    URI(_, _, _, _, query, _) ->
+      let target = { target with path: target.path ++ "?" ++ query }
+      let headers = Cons(("host", target.authority), headers)
+      Silo.Wire.send({ method: method, target: target, headers: headers, body: body })
+    end
+  end
+
+  pfn exercise(cfg, key, presigned_key, payload) do
+    let options = {content_type: Some("application/octet-stream"), create_only: true}
+    let length = String.byte_size(Bytes.to_string(payload))
+    let? _ = Silo.Client.put_bytes(cfg, key, payload, options)
+    let? head = Silo.Client.head(cfg, key)
+    let? _ = check(head.size == Some(length), "HEAD length mismatch")
+    let? stored = Silo.Client.get_bytes(cfg, key)
+    let? _ = check(Bytes.to_string(stored) == Bytes.to_string(payload), "object round-trip mismatch")
+    match DateTime.now() do
+    Err(_) -> Err(Silo.Transport("clock access denied"))
+    Ok(now) ->
+      let? put = Silo.Presign.put_at(cfg, presigned_key, options, now, 60)
+      let? wrong = presigned_request(cfg, presigned_key, put, "PUT",
+        [("content-type", "text/plain"), ("if-none-match", "*")], "presigned")
+      let? _ = check(wrong.status >= 400, "mismatched content type was accepted")
+      let? first = presigned_request(cfg, presigned_key, put, "PUT", put.required_headers, "presigned")
+      let? _ = check(first.status == 200, "presigned upload failed")
+      let? second = presigned_request(cfg, presigned_key, put, "PUT", put.required_headers, "presigned")
+      let? _ = check(second.status == 412, "create-only upload did not refuse an overwrite")
+      let? get = Silo.Presign.get_at(cfg, presigned_key, now, 60)
+      let? downloaded = presigned_request(cfg, presigned_key, get, "GET", get.required_headers, "")
+      let? _ = check(downloaded.status == 200 && downloaded.body == "presigned", "presigned download mismatch")
+      let? expired = Silo.Presign.get_at(cfg, presigned_key, now - 120, 1)
+      let? expired_response = presigned_request(cfg, presigned_key, expired, "GET", expired.required_headers, "")
+      check(expired_response.status >= 400, "expired URL was accepted")
+    end
+  end
+
+  pfn run(cfg) do
+    match Crypto.random_bytes(16) do
+    Err(_) -> Err(Silo.Transport("random source unavailable"))
+    Ok(random) ->
+      let prefix = "silo-smoke/" ++ Bytes.to_hex(random) ++ "/"
+      let key = prefix ++ "binary ☃%.bin"
+      let presigned_key = prefix ++ "presigned.bin"
+      let bytes = Bytes.to_string(Bytes.from_list([0, 255, 65, 10]))
+      let payload = Bytes.from_string(String.repeat(bytes, 2621440))
+      let result = exercise(cfg, key, presigned_key, payload)
+      let cleanup = Silo.Client.delete(cfg, key)
+      let presigned_cleanup = Silo.Client.delete(cfg, presigned_key)
+      let? _ = result
+      let? _ = cleanup
+      let? _ = presigned_cleanup
+      match Silo.Client.head(cfg, key) do
+      Err(Silo.NotFound) -> Ok(())
+      _ -> Err(Silo.Protocol("expected 404 after deleting the test object"))
+      end
+    end
+  end
+
+  pfn config() do
+    let endpoint = env("SILO_ENDPOINT", "")
+    let bucket = env("SILO_BUCKET", "")
+    let region = env("SILO_REGION", "auto")
+    let token = env("SILO_SESSION_TOKEN", "")
+    let? creds = Silo.credentials(env("SILO_ACCESS_KEY_ID", ""), env("SILO_SECRET_ACCESS_KEY", ""),
+      if token == "" do None else Some(token) end)
+    match env("SILO_ADDRESSING", "path") do
+    "local" -> Silo.local_config(endpoint, region, bucket, creds)
+    "path" -> Silo.config(endpoint, region, bucket, Silo.PathStyle, creds)
+    "virtual" -> Silo.config(endpoint, region, bucket, Silo.VirtualHosted, creds)
+    _ -> Err(Silo.InvalidInput("invalid SILO_ADDRESSING"))
+    end
+  end
+
+  fn main() needs IO.Clock, IO.Console, IO.NetConnect, IO.NetConnect.TLS, IO.Process, IO.Random do
+    match config() do
+    Err(error) -> panic(to_string(error))
+    Ok(cfg) ->
+      match run(cfg) do
+      Ok(_) -> println("Silo object and presigned round-trip passed")
+      Err(error) -> panic(to_string(error))
+      end
+    end
+  end
+end

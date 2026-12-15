@@ -1,0 +1,118 @@
+mod SiloSigv4Test do
+
+  pfn require(result) do
+    match result do
+    Ok(value) -> value
+    Err(_) -> panic("expected Ok")
+    end
+  end
+
+  pfn config(token) do
+    let credentials =
+      require(
+        Silo.credentials(
+          "AKIAIOSFODNN7EXAMPLE",
+          "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+          token
+        )
+      )
+    require(
+      Silo.config(
+        "https://s3.amazonaws.com",
+        "us-east-1",
+        "examplebucket",
+        Silo.VirtualHosted,
+        credentials
+      )
+    )
+  end
+
+  describe "Silo signing" do
+    test "matches the published AWS header signature" do
+      let signed =
+        require(
+          Silo.ObjectRequest.signed(
+            config(None),
+            "GET",
+            "test.txt",
+            1369353600,
+            [("range", "bytes=0-9")],
+            ""
+          )
+        )
+      assert Silo.Wire.header(signed.headers, "authorization") == Some("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41")
+    end
+    test "matches the published AWS presigned GET signature" do
+      let request =
+        require(
+          Silo.Presign.get_at(config(None), "test.txt", 1369353600, 86400)
+        )
+      assert String.ends_with(request.url, "&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404")
+      assert request.required_headers == []
+      assert request.expires_at == 1369440000
+    end
+    test "preserves exact key and encoded query order" do
+      let target = require(Silo.target(config(None), "a//snow ☃%+?.png"))
+      assert target.path == "/a//snow%20%E2%98%83%25%2B%3F.png"
+      assert Silo.Sigv4.query([("z", "/"), ("a", "z"), ("a", "+"), ("☃", "")]) == "%E2%98%83=&a=%2B&a=z&z=%2F"
+    end
+    test "rejects invalid origins, lifetimes and browser dot segments" do
+      let creds = require(Silo.credentials("id", "secret", None))
+      assert Result.is_err(Silo.config("https://user@example.com", "auto", "bucket", Silo.PathStyle, creds))
+      assert Result.is_err(Silo.config("https://example.com/prefix", "auto", "bucket", Silo.PathStyle, creds))
+      assert Result.is_err(Silo.config("http://example.com", "auto", "bucket", Silo.PathStyle, creds))
+      assert Result.is_err(Silo.local_config("http://192.0.2.1", "auto", "bucket", creds))
+      assert Result.is_err(Silo.Presign.get_at(config(None), "x", 1369353600, 0))
+      assert Result.is_err(Silo.Presign.get_at(config(None), "x", 1369353600, 604801))
+      assert Result.is_err(Silo.Presign.get_at(config(None), "x/../y", 1369353600, 1))
+      assert Result.is_ok(Silo.Presign.get_at(config(None), "x", 1369353600, 604800))
+    end
+    test "counts UTF-8 bytes at the object key boundary" do
+      let key = String.repeat("é", 512)
+      assert Result.is_ok(Silo.target(config(None), key))
+      match Silo.Presign.get_at(config(None), key ++ "x", 1369353600, 1) do
+      Err(Silo.InvalidInput("invalid object key length")) -> ()
+      _ -> assert false
+      end
+      assert Result.is_err(Silo.target(config(None), ""))
+    end
+    test "sets the signed deadline at both lifetime boundaries" do
+      let now = 1369353600
+      let shortest = require(Silo.Presign.get_at(config(None), "x", now, 1))
+      let longest = require(Silo.Presign.get_at(config(None), "x", now, 604800))
+      assert shortest.expires_at == now + 1
+      assert longest.expires_at == now + 604800
+      match Silo.Presign.get_at(config(None), "x", 253402300800, 1) do
+      Err(Silo.InvalidInput("invalid signing time")) -> ()
+      _ -> assert false
+      end
+    end
+    test "requires the signed browser headers and encodes a session token" do
+      let cfg = config(Some("token+/="))
+      let request =
+        require(
+          Silo.Presign.put_at(
+            cfg,
+            "test.txt",
+            { content_type: Some(" image/png "), create_only: true },
+            1369353600,
+            1
+          )
+        )
+      let changed =
+        require(
+          Silo.Presign.put_at(
+            cfg,
+            "test.txt",
+            { content_type: Some("image/jpeg"), create_only: true },
+            1369353600,
+            1
+          )
+        )
+      assert request.required_headers == [("content-type", "image/png"), ("if-none-match", "*")]
+      assert String.contains(request.url, "X-Amz-Security-Token=token%2B%2F%3D")
+      assert request.url != changed.url
+    end
+  end
+
+end

@@ -1,0 +1,76 @@
+mod Silo.ObjectRequest do
+
+  type SignedObjectRequest = {
+    method : String,
+    target : Silo.Target,
+    headers : List((String, String)),
+    body : String
+  }
+
+  fn timestamp_at(now : { Int | _ >= 0 && _ <= 253402300799 }) : (String, String) do
+    let time = DateTime.from_timestamp(now)
+    (DateTime.format(time, "%Y%m%d"), DateTime.format(time, "%Y%m%dT%H%M%SZ"))
+  end
+
+  fn timestamp(now : Int) : Result((String, String), Silo.Error) do
+    match Silo.Bounds.signing_time(now) do
+    Some(value) -> Ok(timestamp_at(value))
+    None -> Err(Silo.InvalidInput("invalid signing time"))
+    end
+  end
+
+  fn sort_headers(headers : List((String, String))) : List((String, String)) do
+    List.sort_by(headers, fn (left, right) ->
+      let (a, _) = left
+      let (b, _) = right
+      a <= b
+    )
+  end
+
+  fn signed(config : Silo.Config, method : String, key : String, now : Int, headers : List((String, String)), body : String) : Result(SignedObjectRequest, Silo.Error) do
+    let? target = Silo.target(config, key)
+    let? (date, stamp) = timestamp(now)
+    let (access, token) = Silo.signing_identity(config)
+    let hash = Crypto.sha256(body)
+    let fields =
+      [
+        ("host", target.authority),
+        ("x-amz-content-sha256", hash),
+        ("x-amz-date", stamp)
+      ]
+    let fields =
+      match token do
+      None -> fields
+      Some(value) -> Cons(("x-amz-security-token", value), fields)
+      end
+    let signed_headers = sort_headers(List.append(fields, headers))
+    let scope = Silo.Sigv4.scope(date, target.region)
+    let canonical =
+      Silo.Sigv4.canonical_request(
+        method,
+        target.path,
+        "",
+        signed_headers,
+        hash
+      )
+    let signature = Silo.sign(config, date, stamp, canonical)
+    let auth =
+      "AWS4-HMAC-SHA256 Credential=" ++
+      access ++
+      "/" ++
+      scope ++
+      ", SignedHeaders=" ++
+      Silo.Sigv4.signed_headers(signed_headers) ++
+      ", Signature=" ++
+      signature
+    Ok(
+      {
+        method: method,
+        target: target,
+        headers: Cons(("authorization", auth), signed_headers),
+        body: body
+      }
+    )
+  end
+
+end

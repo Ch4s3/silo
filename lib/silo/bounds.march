@@ -1,0 +1,66 @@
+mod Silo.Bounds do
+
+  cap verified
+
+  fn max_transfer_bytes() : { Int | _ == 16777216 } do
+    16777216
+  end
+
+  fn fits_transfer(count : Int, budget : Int) : Bool do
+    count >= 0 && count <= budget
+  end
+
+  doc """A positive key byte count within 1024 bytes fits the S3 key budget."""
+  @[lemma]
+  fn key_fits_byte_budget(count : Int) : { Unit | count < 1 || count > 1024 || fits_transfer(count, 1024) && count > 0 } do
+    ()
+  end
+
+  fn key_length(count : Int) : Option({ Int | _ == count && _ >= 1 && _ <= 1024 }) do
+    if count >= 1 && count <= 1024 do
+      do
+        key_fits_byte_budget(count)
+        Some(count)
+      end
+    else
+      None
+    end
+  end
+
+  fn lifetime(seconds : Int) : Option({ Int | _ == seconds && _ >= 1 && _ <= 604800 }) do
+    if seconds >= 1 && seconds <= 604800 do Some(seconds) else None end
+  end
+
+  fn signing_time(now : Int) : Option({ Int | _ == now && _ >= 0 && _ <= 253402300799 }) do
+    if now >= 0 && now <= 253402300799 do Some(now) else None end
+  end
+
+  doc """The signed expiry is strictly after signing and at most seven days later."""
+  @[lemma]
+  fn expiry_window(now : Int, seconds : Int) : { Unit | now < 0 || now > 253402300799 || seconds < 1 || seconds > 604800 || now + seconds > now && now + seconds <= now + 604800 } do
+    ()
+  end
+
+  fn expiry_at(now : { Int | _ >= 0 && _ <= 253402300799 }, seconds : { Int | _ >= 1 && _ <= 604800 }) : { Int | _ == now + seconds && _ > now && _ <= now + 604800 } do
+    expiry_window(now, seconds)
+    now + seconds
+  end
+
+  doc """An accepted byte count leaves a nonnegative budget and preserves the total."""
+  @[lemma]
+  fn remaining_budget(budget : Int, count : Int) : { Unit | !fits_transfer(count, budget) || budget - count >= 0 && budget - count <= budget && budget - count + count == budget } do
+    ()
+  end
+
+  fn consume(budget : { Int | _ >= 0 }, count : Int) : Option({ Int | _ >= 0 && _ <= budget && _ + count == budget }) do
+    if fits_transfer(count, budget) do
+      do
+        remaining_budget(budget, count)
+        Some(budget - count)
+      end
+    else
+      None
+    end
+  end
+
+end

@@ -1,0 +1,102 @@
+mod SiloHttpTest do
+
+  pfn require(result) do
+    match result do
+    Ok(value) -> value
+    Err(_) -> panic("expected Ok")
+    end
+  end
+
+  pfn response(method, wire) do
+    Silo.Wire.receive(method, fn _ -> Ok(wire))
+  end
+
+  describe "Silo HTTP framing" do
+    test "preserves binary bytes and validates content length" do
+      let bytes = Bytes.to_string(Bytes.from_list([0, 255, 10]))
+      let frame =
+        require(
+          response(
+            "GET",
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n" ++ bytes
+          )
+        )
+      assert Bytes.to_list(Bytes.from_string(frame.body)) == [0, 255, 10]
+      match Silo.Wire.receive("GET", fn _ -> Ok("")) do
+      Err(Silo.Protocol("incomplete HTTP line")) -> ()
+      _ -> assert false
+      end
+    end
+    test "rejects a body cut short by EOF" do
+      let reader =
+        fn count -> if count == 8192 do Ok("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc") else Ok("") end
+      match Silo.Wire.receive("GET", reader) do
+      Err(Silo.Protocol("truncated HTTP body")) -> ()
+      _ -> assert false
+      end
+    end
+    test "decodes chunks and accepts trailers" do
+      let frame =
+        require(
+          response(
+            "GET",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;ext=ok\r\nabc\r\n2\r\nde\r\n0\r\nX-Test: ok\r\n\r\n"
+          )
+        )
+      assert frame.body == "abcde"
+    end
+    test "does not read bodies for HEAD and 204" do
+      let head =
+        require(
+          response("HEAD", "HTTP/1.1 200 OK\r\nContent-Length: 123\r\n\r\n")
+        )
+      let deleted = require(response("DELETE", "HTTP/1.1 204 No Content\r\n\r\n"))
+      assert head.body == "" && deleted.body == ""
+      assert require(Silo.Wire.length(head.headers)) == Some(123)
+    end
+    test "rejects ambiguous and overlong responses before reading the body" do
+      match response(
+        "GET",
+        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n"
+      ) do
+      Err(Silo.Protocol("conflicting HTTP response framing")) -> ()
+      _ -> assert false
+      end
+      match response("GET", "HTTP/1.1 200 OK\r\nContent-Length: 16777217\r\n\r\n") do
+      Err(Silo.TooLarge(16777216)) -> ()
+      _ -> assert false
+      end
+    end
+    test "accepts the full transfer budget and rejects one extra byte" do
+      let budget = Silo.Bounds.max_transfer_bytes()
+      assert budget == Silo.max_object_bytes
+      assert Silo.Bounds.consume(budget, 0) == Some(budget)
+      assert Silo.Bounds.consume(budget, budget) == Some(0)
+      assert Silo.Bounds.consume(budget, budget + 1) == None
+      assert Silo.Bounds.consume(budget, -1) == None
+      match response(
+        "GET",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1000001\r\n"
+      ) do
+      Err(Silo.TooLarge(16777216)) -> ()
+      _ -> assert false
+      end
+    end
+    test "serializes one Host with the non-default port and a zero-length PUT" do
+      let creds = require(Silo.credentials("id", "secret", None))
+      let cfg =
+        require(
+          Silo.local_config("http://127.0.0.1:9000", "auto", "bucket", creds)
+        )
+      let request =
+        require(
+          Silo.ObjectRequest.signed(cfg, "PUT", "a//%+", 1369353600, [], "")
+        )
+      let raw = Silo.Wire.serialize(request)
+      assert String.starts_with(raw, "PUT /bucket/a//%25%2B HTTP/1.1\r\n")
+      assert List.length(String.split(raw, "host: 127.0.0.1:9000\r\n")) == 2
+      assert String.ends_with(raw, "Content-Length: 0\r\n\r\n")
+    end
+  end
+
+end

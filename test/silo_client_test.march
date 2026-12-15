@@ -1,0 +1,30 @@
+mod SiloClientTest do
+
+  pfn classify(status, headers, body) do
+    Silo.Client.classify({ status: status, headers: headers, body: body })
+  end
+
+  describe "Silo service errors" do
+    test "keeps missing, forbidden and precondition failed distinct" do
+      match (classify(404, [], ""), classify(403, [], ""), classify(412, [], "")) do
+      (Err(Silo.NotFound), Err(Silo.Forbidden), Err(Silo.PreconditionFailed)) -> ()
+      _ -> assert false
+      end
+    end
+    test "keeps HTTP status, XML error code and request ID" do
+      let body =
+        "<Error><Code>SlowDown</Code><Message>detail</Message><RequestId>body-id</RequestId></Error>"
+      match classify(503, [("x-amz-request-id", "header-id")], body) do
+      Err(Silo.Service(503, Some("SlowDown"), Some("header-id"))) -> ()
+      _ -> assert false
+      end
+    end
+    test "preserves redirects and invalid XML service responses" do
+      match classify(307, [("location", "https://example.com/")], "not xml") do
+      Err(Silo.Service(307, None, None)) -> ()
+      _ -> assert false
+      end
+    end
+  end
+
+end

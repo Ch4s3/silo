@@ -1,0 +1,375 @@
+mod Silo.Wire do
+
+  needs IO.NetConnect
+  needs IO.NetConnect.TLS
+
+  type ObjectHttpResponse = {
+    status : Int,
+    headers : List((String, String)),
+    body : String
+  }
+
+  pfn header_limit() : { Int | _ == 65536 } do
+    65536
+  end
+
+  pfn body_limit(status : Int) : { Int | _ >= 0 && _ <= 16777216 } do
+    if status >= 200 && status < 300 do
+      Silo.Bounds.max_transfer_bytes()
+    else
+      header_limit()
+    end
+  end
+
+  fn serialize(req : Silo.ObjectRequest.SignedObjectRequest) : String do
+    let headers =
+      List.map(req.headers, fn pair ->
+        let (name, value) = pair
+        name ++ ": " ++ value ++ "\r\n"
+      )
+    req.method ++
+    " " ++
+    req.target.path ++
+    " HTTP/1.1\r\n" ++
+    String.join(headers, "") ++
+    "Connection: close\r\nContent-Length: " ++
+    int_to_string(String.byte_size(req.body)) ++
+    "\r\n\r\n" ++
+    req.body
+  end
+
+  @[diverges]
+  pfn line(read, buffer, limit) do
+    match String.split_first(buffer, "\r\n") do
+    Some((value, rest)) -> do
+      if String.byte_size(value) + 2 > limit do
+        Err(Silo.Protocol("HTTP lines exceed limit"))
+      else
+        Ok((value, rest, limit - String.byte_size(value) - 2))
+      end
+    end
+    None -> do
+      if String.byte_size(buffer) >= limit do
+        Err(Silo.Protocol("HTTP line exceeds limit"))
+      else
+        let? chunk = read(8192)
+        if chunk == "" do
+          Err(Silo.Protocol("incomplete HTTP line"))
+        else
+          line(read, buffer ++ chunk, limit)
+        end
+      end
+    end
+    end
+  end
+
+  @[diverges]
+  pfn read_headers(read, buffer, limit, acc) do
+    let? (value, tail, remaining) = line(read, buffer, limit)
+    if value == "" do
+      Ok((List.reverse(acc), tail, remaining))
+    else
+      match String.split_first(value, ":") do
+      Some((name, field)) -> do
+        if name == "" || String.trim(name) != name || String.contains(name, " ") || String.contains(name, "\t") do
+          Err(Silo.Protocol("invalid HTTP header"))
+        else
+          read_headers(
+            read,
+            tail,
+            remaining,
+            Cons((String.to_lowercase(name), String.trim(field)), acc)
+          )
+        end
+      end
+      None -> Err(Silo.Protocol("invalid HTTP header"))
+      end
+    end
+  end
+
+  pfn values(headers, name) do
+    List.filter_map(headers, fn pair ->
+      let (key, value) = pair
+      if key == name do Some(value) else None end
+    )
+  end
+
+  fn header(headers : List((String, String)), name : String) : Option(String) do
+    match values(headers, name) do
+    Cons(value, _) -> Some(value)
+    Nil -> None
+    end
+  end
+
+  pfn decimal(s) do
+    if s == "" || !List.all(Bytes.to_list(Bytes.from_string(s)), fn byte -> byte >= 48 && byte <= 57) do
+      None
+    else
+      string_to_int(s)
+    end
+  end
+
+  fn length(headers : List((String, String))) : Result(Option(Int), Silo.Error) do
+    match values(headers, "content-length") do
+    Nil -> Ok(None)
+    Cons(value, Nil) -> do
+      match decimal(value) do
+      Some(n) -> Ok(Some(n))
+      None -> Err(Silo.Protocol("invalid Content-Length"))
+      end
+    end
+    _ -> Err(Silo.Protocol("multiple Content-Length headers"))
+    end
+  end
+
+  @[diverges]
+  pfn exact(read, buffer, count, acc) do
+    let size = String.byte_size(buffer)
+    if size >= count do
+      do
+        let part = String.slice_bytes(buffer, 0, count)
+        let rest = String.slice_bytes(buffer, count, size - count)
+        Ok((String.join(List.reverse(Cons(part, acc)), ""), rest))
+      end
+    else
+      let? chunk = read(65536)
+      if chunk == "" do
+        Err(Silo.Protocol("truncated HTTP body"))
+      else
+        exact(read, chunk, count - size, Cons(buffer, acc))
+      end
+    end
+  end
+
+  @[diverges]
+  pfn to_eof(read, buffer, remaining : { Int | _ >= 0 }, limit, acc) do
+    let size = String.byte_size(buffer)
+    match Silo.Bounds.consume(remaining, size) do
+    None -> Err(Silo.TooLarge(limit))
+    Some(left) -> do
+      let? chunk = read(65536)
+      let parts = Cons(buffer, acc)
+      if chunk == "" do
+        Ok(String.join(List.reverse(parts), ""))
+      else
+        to_eof(read, chunk, left, limit, parts)
+      end
+    end
+    end
+  end
+
+  pfn digit(c) do
+    if c >= 48 && c <= 57 do
+      c - 48
+    else
+      if c >= 97 && c <= 102 do c - 87 else -1 end
+    end
+  end
+
+  pfn chunk_size(value, limit) do
+    let raw =
+      match String.split_first(value, ";") do
+      Some((size, _)) -> size
+      None -> value
+      end
+    let digits = Bytes.to_list(Bytes.from_string(String.to_lowercase(raw)))
+    if raw == "" do
+      Err(Silo.Protocol("empty HTTP chunk size"))
+    else
+      List.fold_left(digits, Ok(0), fn (acc, c) ->
+        let? size = acc
+        let n = digit(c)
+        if n < 0 do
+          Err(Silo.Protocol("invalid HTTP chunk size"))
+        else
+          if size > limit do Ok(limit + 1) else Ok(size * 16 + n) end
+        end
+      )
+    end
+  end
+
+  @[diverges]
+  pfn chunks(read, buffer, remaining : { Int | _ >= 0 }, limit, framing, acc) do
+    let? (size_line, after_line, budget) = line(read, buffer, framing)
+    let? size = chunk_size(size_line, limit)
+    if size == 0 do
+      let? (_, _, _) = read_headers(read, after_line, budget, [])
+      Ok(String.join(List.reverse(acc), ""))
+    else
+      match Silo.Bounds.consume(remaining, size) do
+      None -> Err(Silo.TooLarge(limit))
+      Some(left) -> do
+        if budget < 2 do
+          Err(Silo.Protocol("HTTP chunk framing exceeds limit"))
+        else
+          let? (data, tail) = exact(read, after_line, size, [])
+          let? (separator, next) = exact(read, tail, 2, [])
+          if separator != "\r\n" do
+            Err(Silo.Protocol("invalid HTTP chunk delimiter"))
+          else
+            chunks(read, next, left, limit, budget - 2, Cons(data, acc))
+          end
+        end
+      end
+      end
+    end
+  end
+
+  pfn status_code(value) do
+    match String.split(value, " ") do
+    Cons(version, Cons(code, _)) -> do
+      if version != "HTTP/1.1" && version != "HTTP/1.0" do
+        Err(Silo.Protocol("invalid HTTP version"))
+      else
+        match decimal(code) do
+        Some(n) -> do
+          if n >= 100 && n <= 599 && String.byte_size(code) == 3 do
+            Ok(n)
+          else
+            Err(Silo.Protocol("invalid HTTP status"))
+          end
+        end
+        None -> Err(Silo.Protocol("invalid HTTP status"))
+        end
+      end
+    end
+    _ -> Err(Silo.Protocol("invalid HTTP status line"))
+    end
+  end
+
+  pfn read_body(read, method, status, headers, tail) do
+    let? size = length(headers)
+    let encoding = values(headers, "transfer-encoding")
+    let limit = body_limit(status)
+    if encoding != [] && size != None do
+      Err(Silo.Protocol("conflicting HTTP response framing"))
+    else
+      if method == "HEAD" || status == 204 || status == 304 do
+        Ok("")
+      else
+        match (encoding, size) do
+        (Cons(value, Nil), None) -> do
+          if String.to_lowercase(value) == "chunked" do
+            chunks(read, tail, limit, limit, header_limit(), [])
+          else
+            Err(Silo.Protocol("unsupported HTTP transfer encoding"))
+          end
+        end
+        (Nil, Some(count)) -> do
+          match Silo.Bounds.consume(limit, count) do
+          None -> Err(Silo.TooLarge(limit))
+          Some(_) -> do
+            let? (body, _) = exact(read, tail, count, [])
+            Ok(body)
+          end
+          end
+        end
+        (Nil, None) -> to_eof(read, tail, limit, limit, [])
+        _ -> Err(Silo.Protocol("unsupported HTTP transfer encoding"))
+        end
+      end
+    end
+  end
+
+  @[diverges]
+  pfn read_response(read, method, buffer, limit) do
+    let? (status_line, rest, remaining) = line(read, buffer, limit)
+    let? status = status_code(status_line)
+    let? (headers, tail, budget) = read_headers(read, rest, remaining, [])
+    if status == 101 do
+      Err(Silo.Protocol("unexpected HTTP upgrade"))
+    else
+      if status < 200 do
+        read_response(read, method, tail, budget)
+      else
+        do
+          let body_result =
+            match read_body(read, method, status, headers, tail) do
+            Err(Silo.TooLarge(_)) -> do
+              if status >= 300 do
+                Ok("")
+              else
+                Err(Silo.TooLarge(Silo.max_object_bytes))
+              end
+            end
+            result -> result
+            end
+          let? body = body_result
+          Ok({ status: status, headers: headers, body: body })
+        end
+      end
+    end
+  end
+
+  fn receive(method : String, read) do
+    read_response(read, method, "", header_limit())
+  end
+
+  pfn tls_exchange(socket, req, raw) do
+    match Tls.client_ctx(Tls.default_client_config()) do
+    Ok(Ok(ctx)) -> do
+      let result =
+        match Tls.connect(socket, ctx, req.target.host) do
+        Ok(conn) -> do
+          let result =
+            -- March's native TLS write sends the whole buffer or returns Err.
+            match Tls.write(conn, raw) do
+            Ok(_) -> do
+              receive(req.method, fn n ->
+                match Tls.read(conn, n) do
+                Ok(data) -> Ok(data)
+                Err(_) -> Err(Silo.Transport("TLS read failed"))
+                end
+              )
+            end
+            Err(_) -> Err(Silo.Transport("TLS write failed"))
+            end
+          Tls.close(conn)
+          result
+        end
+        Err(_) -> Err(Silo.Transport("TLS handshake failed"))
+        end
+      Tls.ctx_free(ctx)
+      result
+    end
+    _ -> Err(Silo.Transport("TLS setup failed"))
+    end
+  end
+
+  pfn plain_exchange(socket, req, raw) do
+    match Socket.write(socket, raw) do
+    Ok(_) -> do
+      receive(req.method, fn n ->
+        match Socket.recv(socket, n) do
+        Ok(data) -> Ok(data)
+        Err(_) -> Err(Silo.Transport("HTTP read failed"))
+        end
+      )
+    end
+    Err(_) -> Err(Silo.Transport("HTTP write failed"))
+    end
+  end
+
+  fn send(req : Silo.ObjectRequest.SignedObjectRequest) : Result(ObjectHttpResponse, Silo.Error) do
+    let raw = serialize(req)
+    match Socket.connect_timeout(req.target.host, req.target.port, 5000) do
+    Ok(Ok(socket)) -> do
+      let result =
+        match Socket.set_recv_timeout(socket, 15000) do
+        Ok(_) -> do
+          if req.target.tls do
+            tls_exchange(socket, req, raw)
+          else
+            plain_exchange(socket, req, raw)
+          end
+        end
+        Err(_) -> Err(Silo.Transport("could not configure read timeout"))
+        end
+      let _ = Socket.close(socket)
+      result
+    end
+    _ -> Err(Silo.Transport("connection failed"))
+    end
+  end
+
+end

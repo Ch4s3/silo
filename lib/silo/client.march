@@ -1,0 +1,117 @@
+mod Silo.Client do
+
+  needs IO.Clock
+  needs IO.NetConnect
+  needs IO.NetConnect.TLS
+
+  pfn xml_field(root, name) do
+    match Xml.find(root, name) do
+    Some(node) -> Xml.text(node)
+    None -> None
+    end
+  end
+
+  pfn service_error(response) do
+    let header_id = Silo.Wire.header(response.headers, "x-amz-request-id")
+    match Xml.parse(response.body) do
+    Ok(document) -> do
+      let root = Xml.root(document)
+      let request_id =
+        match header_id do
+        Some(_) -> header_id
+        None -> xml_field(root, "RequestId")
+        end
+      Silo.Service(response.status, xml_field(root, "Code"), request_id)
+    end
+    Err(_) -> Silo.Service(response.status, None, header_id)
+    end
+  end
+
+  fn classify(response : Silo.Wire.ObjectHttpResponse) : Result(Silo.Wire.ObjectHttpResponse, Silo.Error) do
+    match response.status do
+    403 -> Err(Silo.Forbidden)
+    404 -> Err(Silo.NotFound)
+    412 -> Err(Silo.PreconditionFailed)
+    code -> do
+      if code >= 200 && code < 300 do
+        Ok(response)
+      else
+        Err(service_error(response))
+      end
+    end
+    end
+  end
+
+  pfn execute(config, method, key, headers, body) do
+    match DateTime.now() do
+    Err(_) -> Err(Silo.Transport("clock access denied"))
+    Ok(now) -> do
+      let? request = Silo.ObjectRequest.signed(config, method, key, now, headers, body)
+      let? response = Silo.Wire.send(request)
+      classify(response)
+    end
+    end
+  end
+
+  pfn metadata(response, size) do
+    {
+      size: size,
+      etag: Silo.Wire.header(response.headers, "etag"),
+      content_type: Silo.Wire.header(response.headers, "content-type")
+    }
+  end
+
+  doc """
+  Upload up to 16 MiB from memory. The object key must contain 1 to 1024
+  bytes before URL encoding. Set create_only to reject an existing object
+  with PreconditionFailed. Zero-length objects are supported.
+  """
+  fn put_bytes(config : Silo.Config, key : String, body : Bytes, options : Silo.PutOptions) : Result(Silo.ObjectMeta, Silo.Error) do
+    let raw = Bytes.to_string(body)
+    let budget = Silo.Bounds.max_transfer_bytes()
+    match Silo.Bounds.consume(budget, String.byte_size(raw)) do
+    None -> Err(Silo.TooLarge(budget))
+    Some(_) -> do
+      let? headers = Silo.put_headers(options)
+      let? response = execute(config, "PUT", key, headers, raw)
+      Ok(
+        {
+          size: Some(String.byte_size(raw)),
+          etag: Silo.Wire.header(response.headers, "etag"),
+          content_type: options.content_type
+        }
+      )
+    end
+    end
+  end
+
+  doc """
+  Download the whole object into memory. Returns TooLarge if the body exceeds
+  16 MiB and Protocol on malformed framing or detected truncation.
+  """
+  fn get_bytes(config : Silo.Config, key : String) : Result(Bytes, Silo.Error) do
+    let? response = execute(config, "GET", key, [], "")
+    if response.status == 200 do
+      Ok(Bytes.from_string(response.body))
+    else
+      Err(Silo.Protocol("unexpected status for GetObject"))
+    end
+  end
+
+  doc """
+  Read object metadata without downloading the body. Permission errors stay
+  Forbidden, including when a provider conceals the existence of the object.
+  """
+  fn head(config : Silo.Config, key : String) : Result(Silo.ObjectMeta, Silo.Error) do
+    let? response = execute(config, "HEAD", key, [], "")
+    let? size = Silo.Wire.length(response.headers)
+    Ok(metadata(response, size))
+  end
+
+  doc """Delete an object by key and return the provider outcome."""
+  fn delete(config : Silo.Config, key : String) : Result((), Silo.Error) do
+    let? _ = execute(config, "DELETE", key, [], "")
+    Ok(())
+  end
+
+end

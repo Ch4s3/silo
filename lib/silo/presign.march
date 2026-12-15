@@ -1,0 +1,80 @@
+mod Silo.Presign do
+
+  pfn presign(config, method, key, now, ttl, headers) do
+    match Silo.Bounds.lifetime(ttl) do
+    None -> Err(Silo.InvalidInput("invalid presigned URL lifetime"))
+    Some(seconds) -> do
+      if List.any(String.split(key, "/"), fn part -> part == "." || part == "..") do
+        Err(
+          Silo.InvalidInput("presigned object keys cannot contain dot segments")
+        )
+      else
+        let? target = Silo.target(config, key)
+        match Silo.Bounds.signing_time(now) do
+        None -> Err(Silo.InvalidInput("invalid signing time"))
+        Some(signing_time) -> do
+          let (date, stamp) = Silo.ObjectRequest.timestamp_at(signing_time)
+          let (access, token) = Silo.signing_identity(config)
+          let signed =
+            Silo.ObjectRequest.sort_headers(
+              Cons(("host", target.authority), headers)
+            )
+          let scope = Silo.Sigv4.scope(date, target.region)
+          let params =
+            [
+              ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
+              ("X-Amz-Credential", access ++ "/" ++ scope),
+              ("X-Amz-Date", stamp),
+              ("X-Amz-Expires", int_to_string(seconds)),
+              ("X-Amz-SignedHeaders", Silo.Sigv4.signed_headers(signed))
+            ]
+          let params =
+            match token do
+            None -> params
+            Some(value) -> Cons(("X-Amz-Security-Token", value), params)
+            end
+          let query = Silo.Sigv4.query(params)
+          let canonical =
+            Silo.Sigv4.canonical_request(
+              method,
+              target.path,
+              query,
+              signed,
+              "UNSIGNED-PAYLOAD"
+            )
+          let signature = Silo.sign(config, date, stamp, canonical)
+          Ok(
+            {
+              url: target.origin ++ target.path ++ "?" ++ query ++ "&X-Amz-Signature=" ++ signature,
+              required_headers: headers,
+              expires_at: Silo.Bounds.expiry_at(signing_time, seconds)
+            }
+          )
+        end
+        end
+      end
+    end
+    end
+  end
+
+  doc """
+  Sign a GET URL offline. Supply the UTC Unix signing time and a lifetime from
+  1 to 604800 seconds. Keys must contain 1 to 1024 bytes before URL encoding,
+  with no standalone dot segments. Temporary credentials can expire before
+  the returned signed deadline.
+  """
+  fn get_at(config : Silo.Config, key : String, now : Int, expires_in_seconds : Int) : Result(Silo.SignedRequest, Silo.Error) do
+    presign(config, "GET", key, now, expires_in_seconds, [])
+  end
+
+  doc """
+  Sign a PUT URL offline with the same key and lifetime limits as get_at.
+  The uploader must send the returned required_headers, including any
+  signed Content-Type or If-None-Match header.
+  """
+  fn put_at(config : Silo.Config, key : String, options : Silo.PutOptions, now : Int, expires_in_seconds : Int) : Result(Silo.SignedRequest, Silo.Error) do
+    let? headers = Silo.put_headers(options)
+    presign(config, "PUT", key, now, expires_in_seconds, headers)
+  end
+
+end

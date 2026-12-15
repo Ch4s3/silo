@@ -1,0 +1,95 @@
+mod Silo.Sigv4 do
+
+  fn query(pairs : List((String, String))) : String do
+    let encoded =
+      List.map(pairs, fn pair ->
+        let (name, value) = pair
+        (Uri.encode(name), Uri.encode(value))
+      )
+    let sorted =
+      List.sort_by(encoded, fn (left, right) ->
+        let (a, av) = left
+        let (b, bv) = right
+        if a == b do av <= bv else a < b end
+      )
+    String.join(List.map(sorted, fn pair -> do
+      let (name, value) = pair
+      name ++ "=" ++ value
+    end), "&")
+  end
+
+  fn signed_headers(headers : List((String, String))) : String do
+    String.join(List.map(headers, fn pair -> do
+      let (name, _) = pair
+      name
+    end), ";")
+  end
+
+  fn canonical_request(method, path, query_string, headers, payload_hash) do
+    let lines =
+      List.map(headers, fn pair ->
+        let (name, value) = pair
+        name ++ ":" ++ value ++ "\n"
+      )
+    method ++
+    "\n" ++
+    path ++
+    "\n" ++
+    query_string ++
+    "\n" ++
+    String.join(lines, "") ++
+    "\n" ++
+    signed_headers(headers) ++
+    "\n" ++
+    payload_hash
+  end
+
+  fn scope(date, region) do
+    date ++ "/" ++ region ++ "/s3/aws4_request"
+  end
+
+  pfn sha256_bytes(data) do
+    let digest = stdlib_sha256(Bytes.to_string(Bytes.from_list(data)))
+    match Bytes.from_hex(digest) do
+    Ok(bytes) -> Bytes.to_list(bytes)
+    Err(_) -> panic("invalid SHA-256 digest")
+    end
+  end
+
+  -- Use the SHA-256 primitive for RFC 2104. March's native HMAC wrapper
+  -- can fail when linked into the ForgePM server, even with a valid key.
+  pfn hmac_bytes(raw_key, message) do
+    let block_size = 64
+    let key =
+      if List.length(raw_key) > block_size do
+        sha256_bytes(raw_key)
+      else
+        raw_key
+      end
+    let padded = List.append(key, List.repeat(0, block_size - List.length(key)))
+    let inner_pad = List.map(padded, fn byte -> int_xor(byte, 54))
+    let outer_pad = List.map(padded, fn byte -> int_xor(byte, 92))
+    let inner =
+      sha256_bytes(
+        List.append(inner_pad, Bytes.to_list(Bytes.from_string(message)))
+      )
+    sha256_bytes(List.append(outer_pad, inner))
+  end
+
+  fn signature(secret, date, region, stamp, canonical) do
+    let k_date = hmac_bytes(Bytes.to_list(Bytes.from_string("AWS4" ++ secret)), date)
+    let k_region = hmac_bytes(k_date, region)
+    let k_service = hmac_bytes(k_region, "s3")
+    let k_sign = hmac_bytes(k_service, "aws4_request")
+    let message =
+      """AWS4-HMAC-SHA256
+""" ++
+      stamp ++
+      "\n" ++
+      scope(date, region) ++
+      "\n" ++
+      Crypto.sha256(canonical)
+    Bytes.to_hex(Bytes.from_list(hmac_bytes(k_sign, message)))
+  end
+
+end
