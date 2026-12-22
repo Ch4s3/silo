@@ -1,6 +1,6 @@
 [package]
 name = "silo"
-version = "0.1.0"
+version = "0.1.1"
 type = "lib"
 description = "S3-compatible object storage and presigned URLs for March"
 license = "MIT"
