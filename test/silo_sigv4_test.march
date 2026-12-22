@@ -67,6 +67,25 @@ mod SiloSigv4Test do
       assert Result.is_err(Silo.Presign.get_at(config(None), "x/../y", 1369353600, 1))
       assert Result.is_ok(Silo.Presign.get_at(config(None), "x", 1369353600, 604800))
     end
+    test "accepts exactly an origin with an optional port and trailing slash" do
+      let creds = require(Silo.credentials("id", "secret", None))
+      assert Result.is_ok(Silo.config("https://example.com", "auto", "bucket", Silo.PathStyle, creds))
+      assert Result.is_ok(Silo.config("https://example.com/", "auto", "bucket", Silo.PathStyle, creds))
+      assert Result.is_ok(Silo.config("https://example.com:8443", "auto", "bucket", Silo.PathStyle, creds))
+      assert Result.is_ok(Silo.config("https://Example.COM", "auto", "bucket", Silo.PathStyle, creds))
+      assert Result.is_ok(Silo.local_config("http://127.0.0.1:9000/", "auto", "bucket", creds))
+      assert Result.is_err(Silo.config("https://", "auto", "bucket", Silo.PathStyle, creds))
+      assert Result.is_err(Silo.config("example.com", "auto", "bucket", Silo.PathStyle, creds))
+      assert Result.is_err(Silo.config("https://example.com?x=1", "auto", "bucket", Silo.PathStyle, creds))
+      assert Result.is_err(Silo.config("https://example.com/?", "auto", "bucket", Silo.PathStyle, creds))
+      assert Result.is_err(Silo.config("https://example.com#top", "auto", "bucket", Silo.PathStyle, creds))
+      assert Result.is_err(Silo.config("https://example.com//", "auto", "bucket", Silo.PathStyle, creds))
+      assert Result.is_err(Silo.config("https://example.com:080", "auto", "bucket", Silo.PathStyle, creds))
+      assert Result.is_err(Silo.config("https://example.com:0", "auto", "bucket", Silo.PathStyle, creds))
+      assert Result.is_err(Silo.config("https://example.com:65536", "auto", "bucket", Silo.PathStyle, creds))
+      assert Result.is_err(Silo.config("https://example.com:", "auto", "bucket", Silo.PathStyle, creds))
+      assert Result.is_err(Silo.config("HTTPS://example.com", "auto", "bucket", Silo.PathStyle, creds))
+    end
     test "counts UTF-8 bytes at the object key boundary" do
       let key = String.repeat("é", 512)
       assert Result.is_ok(Silo.target(config(None), key))

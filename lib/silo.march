@@ -79,21 +79,56 @@ mod Silo do
     List.all(String.split(s, "."), label) && s != ""
   end
 
+  -- Split `scheme://host[:port][/]` into (scheme, host, port). None for anything else: a path,
+  -- query, fragment or userinfo, an empty host, or a port not written in canonical decimal.
+  -- Parsed by hand, not with Uri.parse, because Uri's fields changed from String to
+  -- Option(String) after March 0.9.0, and Silo builds on both.
+  pfn split_origin(endpoint) do
+    match String.split_first(endpoint, "://") do
+    None -> None
+    Some((scheme, rest0)) -> do
+      let rest =
+        if String.ends_with(rest0, "/") do
+          String.slice(rest0, 0, String.byte_size(rest0) - 1)
+        else
+          rest0
+        end
+      if rest == "" || String.contains(rest, "/") || String.contains(rest, "?") || String.contains(rest, "#") || String.contains(rest, "@") do
+        None
+      else
+        match String.split_first(rest, ":") do
+        None -> Some((scheme, rest, None))
+        Some((host, digits)) -> do
+          match String.to_int(digits) do
+          Ok(n) -> do
+            if int_to_string(n) == digits do
+              Some((scheme, host, Some(n)))
+            else
+              None
+            end
+          end
+          Err(_) -> None
+          end
+        end
+        end
+      end
+    end
+    end
+  end
+
   pfn checked_config(endpoint, region, bucket, addressing, creds, local) do
-    match Uri.parse(endpoint) do
-    URI(scheme, raw_host, port, path, query, fragment) -> do
+    let parts =
+      match split_origin(endpoint) do
+      Some(origin) -> origin
+      None -> ("", "", None)
+      end
+    match parts do
+    (scheme, raw_host, port) -> do
       let host = String.to_lowercase(raw_host)
       let default_port = if local do 80 else 443 end
       let p = Option.unwrap_or(port, default_port)
       let expected_scheme = if local do "http" else "https" end
-      let plain_host = scheme ++ "://" ++ raw_host
-      let authority =
-        match port do
-        None -> plain_host
-        Some(n) -> plain_host ++ ":" ++ int_to_string(n)
-        end
-      let valid_origin =
-        (endpoint == authority || endpoint == authority ++ "/") && query == "" && fragment == "" && (path == "" || path == "/") && scheme == expected_scheme && p >= 1 && p <= 65535 && hostname(host)
+      let valid_origin = scheme == expected_scheme && p >= 1 && p <= 65535 && hostname(host)
       if !valid_origin || local && host != "127.0.0.1" do
         Err(Silo.Error.InvalidInput("invalid S3 endpoint"))
       else
